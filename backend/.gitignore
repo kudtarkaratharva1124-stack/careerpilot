@@ -1,0 +1,8 @@
+data/
+uploads/
+generated/
+.venv/
+__pycache__/
+.pytest_cache/
+.env
+private-storage/
