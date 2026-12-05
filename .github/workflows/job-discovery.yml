@@ -1,0 +1,42 @@
+name: Job discovery
+
+on:
+  schedule:
+    - cron: '7,37 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: careerpilot-job-discovery
+  cancel-in-progress: false
+
+jobs:
+  discovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Install backend dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Run scheduled work
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DISCOVERY_INTERVAL_MINUTES: ${{ vars.DISCOVERY_INTERVAL_MINUTES || '360' }}
+        run: |
+          case "$DATABASE_URL" in
+            postgres://*|postgresql://*|postgresql+psycopg://*) ;;
+            *) echo "::error::Configure DATABASE_URL with the PostgreSQL connection URL"; exit 1 ;;
+          esac
+          python -m app.worker --once
