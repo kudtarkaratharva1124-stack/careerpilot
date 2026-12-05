@@ -17,7 +17,7 @@ class Storage:
             self.root.chmod(0o700)
     def put(self, key: str, data: bytes):
         if self.client:
-            self.client.put_object(Bucket=self.bucket, Key=key, Body=data, ServerSideEncryption="AES256")
+            self.client.put_object(Bucket=self.bucket, Key=key, Body=data)
         else:
             path=(self.root/key).resolve()
             if self.root not in path.parents: raise ValueError("Invalid storage key")
