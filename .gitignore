@@ -1,0 +1,17 @@
+node_modules/
+.next/
+.env
+
+backend/private-storage/
+backend/.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+*.tsbuildinfo
+
+.env.*
+!.env.example
+*.db
+*.sqlite
+*.sqlite3
+.DS_Store

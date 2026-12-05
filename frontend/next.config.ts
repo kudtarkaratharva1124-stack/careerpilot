@@ -1,1 +1,9 @@
-import type { NextConfig } from "next"; const nextConfig: NextConfig = {}; export default nextConfig;
+import type { NextConfig } from "next";
+
+const backend = (process.env.CAREERPILOT_API_URL || "http://localhost:8000").replace(/\/$/, "");
+const nextConfig: NextConfig = {
+  async rewrites() {
+    return [{ source: "/api/:path*", destination: `${backend}/api/:path*` }];
+  },
+};
+export default nextConfig;

@@ -81,18 +81,21 @@ def tokenize(text: str):
 
 def score_job(profile: dict, jd: str):
     terms = tokenize(jd)
-    skill_map = {s.lower(): s for s in profile.get("skills", [])}
-    matched = [v for k,v in skill_map.items() if k in terms]
-    missing = [s for s in KNOWN_SKILLS if s.lower() in terms and s.lower() not in skill_map]
-    # transparent heuristic; not a hiring probability
-    jd_skill_terms = [s for s in KNOWN_SKILLS if s.lower() in terms]
+    lower_jd = jd.lower()
+    def mentions(skill):
+        return bool(re.search(r"(?<![a-z0-9])" + re.escape(skill.lower()) + r"(?![a-z0-9])", lower_jd))
+    skills = [s.strip() for s in profile.get("skills", []) if isinstance(s, str) and s.strip()]
+    matched = [skill for skill in skills if mentions(skill)]
+    jd_skill_terms = [skill for skill in KNOWN_SKILLS if mentions(skill)]
+    missing = [skill for skill in jd_skill_terms if skill.lower() not in {x.lower() for x in skills}]
     coverage = len(matched) / max(1, len(jd_skill_terms))
-    profile_terms = tokenize(" ".join(profile.get("skills", [])) + " " +
+    profile_terms = tokenize(" ".join(skills) + " " +
         " ".join(x.get("text","") for key in ("experience","education","projects") for x in profile.get(key,[]) if isinstance(x,dict)))
-    keyword_coverage = len(terms & profile_terms) / max(1, min(len(terms), 40))
+    keyword_coverage = min(len(terms & profile_terms), 40) / max(1, min(len(terms), 40))
     score = max(0, min(100, round((coverage * 70 + keyword_coverage * 30))))
     return {"score": score, "matched_skills": matched, "missing_skills": missing,
-            "note": "Heuristic keyword overlap, not an ATS score or probability of selection."}
+            "score_breakdown":{"catalogue_skill_coverage":round(coverage*70),"profile_keyword_overlap":round(keyword_coverage*30)},
+            "note": "Deterministic keyword overlap, not an AI judgment, ATS score, or probability of selection."}
 
 def build_resume_pdf(profile: dict, role: str, company: str, filename: str, job_description: str = "") -> Path:
     from reportlab.lib.pagesizes import A4
@@ -139,4 +142,5 @@ def build_resume_pdf(profile: dict, role: str, company: str, filename: str, job_
         story += [Paragraph("CERTIFICATIONS", styles["Section"]), Paragraph(escape(" • ".join(profile["certifications"])), styles["BodySmall"])]
     doc = SimpleDocTemplate(str(path), pagesize=A4, rightMargin=17*mm, leftMargin=17*mm, topMargin=15*mm, bottomMargin=15*mm, title=f"{role} - {company}")
     doc.build(story)
+    path.chmod(0o600)
     return path

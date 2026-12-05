@@ -6,3 +6,11 @@ pydantic==2.11.3
 pypdf==5.4.0
 python-docx==1.1.2
 reportlab==4.4.0
+email-validator==2.2.0
+itsdangerous==2.2.0
+psycopg[binary]>=3.2.6,<4
+boto3==1.37.18
+alembic==1.15.2
+APScheduler==3.11.0
+pytest==8.3.5
+httpx==0.28.1
