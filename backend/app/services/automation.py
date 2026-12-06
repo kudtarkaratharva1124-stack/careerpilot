@@ -182,7 +182,8 @@ def choose_resume(db, user_id, description, role):
                          .order_by(ResumeSource.uploaded_at.desc(), ResumeSource.id.desc()).limit(50)).all()
     def relevance(source):
         category = load(get_record(db, user_id, "resume_category", str(source.id))).get("category", "")
-        return score_job(extract_profile([source.extracted_text]), description)["score"], len(tokenize(category) & tokenize(role))
+        return (score_job(extract_profile([source.extracted_text]), description)["score"],
+                len(tokenize(source.extracted_text) & tokenize(description)), len(tokenize(category) & tokenize(role)))
     return max(choices, key=relevance, default=None)
 
 
@@ -201,9 +202,9 @@ def prioritize_verified_profile(profile, source):
     return result
 
 
-def describe_match(db, user_id, profile, job, settings, resume_id=None):
+def describe_match(db, user_id, profile, job, settings, resume_id=None, scored=None):
     description = job.description.strip()
-    result = score_job(profile, description) if description else score_job({}, "")
+    result = scored if scored is not None else (score_job(profile, description) if description else score_job({}, ""))
     concerns = []
     if job.company.casefold() in {item.casefold() for item in settings.excluded_companies}:
         concerns.append("Excluded company")

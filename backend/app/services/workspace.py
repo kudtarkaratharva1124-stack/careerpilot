@@ -469,7 +469,8 @@ def outreach(key: str, data: Outreach, db=Depends(get_db), user=Depends(current_
 
 @router.get("/export")
 def export_account(db=Depends(get_db), user=Depends(current_user)):
-    kinds = ("settings", "private_job", "email_event", "contact", "outreach", "resume_category", "linkedin_post")
+    kinds = ("settings", "private_job", "email_event", "contact", "outreach", "resume_category", "linkedin_post",
+             "resume_project", "resume_prefs", "resume_links", "resume_evidence", "resume_skill", "resume_ai_skill", "resume_resolution", "resume_draft")
     apps = db.scalars(select(JobApplication).filter_by(user_id=user.id)).all()
     resume_rows = db.scalars(select(ResumeSource).filter_by(user_id=user.id)).all()
     return {"email": user.email, "profile": profile_for(db, user.id),

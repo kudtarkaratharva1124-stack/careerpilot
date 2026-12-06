@@ -13,14 +13,17 @@ from sqlalchemy.exc import IntegrityError
 from .db import Base, engine, get_db
 from .models import User, ResumeSource, Profile, JobApplication, Job, Artifact, Approval, Submission, Preference, AuditLog, Notification, AuthSession, AuthThrottle
 from .schemas import ProfileUpdate, MatchRequest, ApplicationCreate, ApplicationUpdate, Register, Login, PrepareRequest, ApprovalRequest, SubmissionRequest, DiscoverRequest, CoverLetterUpdate, ApplicationDraftUpdate
-from .resume import extract_text, extract_profile, score_job, build_resume_pdf
+from .resume import extract_text, extract_profile, score_job
 from .security import hash_password, verify_password, set_session, current_user, revoke_session
 from .services.storage import storage
 from .services.oauth import router as integration_router
 from .services.workspace import router as automation_router
 from .services.automation import (candidate_profile, choose_resume, describe_match, normalize_url,
-                                  prioritize_verified_profile, profile_fingerprint, save, settings_for)
+                                  profile_fingerprint, save, settings_for)
 from .services.applications import app_row, prepare_application
+from .services.resume_workspace import (artifact_view, candidate as resume_candidate, compose_for_user,
+                                        create_resume_artifact, refresh_skill_evidence, router as resume_router)
+from .services.resumes import discover_skills, match_resume, preferences as resume_preferences
 from .connectors.public_boards import CONNECTORS
 from .connectors.base import JobListing
 
@@ -46,6 +49,7 @@ class OriginGuard(BaseHTTPMiddleware):
 app.add_middleware(OriginGuard)
 app.include_router(integration_router)
 app.include_router(automation_router)
+app.include_router(resume_router)
 
 def profile_dict(p):
     return {"full_name":p.full_name,"email":p.email,"phone":p.phone,"location":p.location,"headline":p.headline,"summary":p.summary,"skills":json.loads(p.skills or "[]"),"experience":json.loads(p.experience or "[]"),"education":json.loads(p.education or "[]"),"projects":json.loads(p.projects or "[]"),"certifications":json.loads(p.certifications or "[]")}
@@ -120,10 +124,11 @@ def me(user:User=Depends(current_user)): return {"id":user.id,"email":user.email
 def read_profile(db:Session=Depends(get_db),user:User=Depends(current_user)): return profile_dict(profile_for(db,user))
 @app.put("/api/profile")
 def update_profile(data:ProfileUpdate,db:Session=Depends(get_db),user:User=Depends(current_user)):
+    db.execute(select(User.id).where(User.id == user.id).with_for_update()).scalar_one()
     p=profile_for(db,user)
     for field,value in data.model_dump().items(): setattr(p,field,json.dumps(value,ensure_ascii=False) if isinstance(value,(list,dict)) else value)
     save(db, user.id, "profile_review", "latest", {"fingerprint": profile_fingerprint(candidate_profile(p))})
-    invalidate_for_profile_change(db,user); db.commit(); return profile_dict(p)
+    invalidate_for_profile_change(db,user); refresh_skill_evidence(db, user.id); db.commit(); return profile_dict(p)
 def invalidate_for_profile_change(db,user):
     for row in db.query(JobApplication).filter_by(user_id=user.id).all(): invalidate_approval(db,row,user)
 @app.get("/api/resumes")
@@ -156,6 +161,7 @@ async def upload_resumes(files:list[UploadFile]=File(...),db:Session=Depends(get
         staged.append((file,content,suffix,extracted))
     uploaded=[]; stored_keys=[]
     try:
+        db.execute(select(User.id).where(User.id == user.id).with_for_update()).scalar_one()
         for file,content,suffix,extracted in staged:
             key=f"users/{user.id}/sources/{uuid.uuid4().hex}{suffix}"
             storage.put(key,content);stored_keys.append(key)
@@ -164,9 +170,13 @@ async def upload_resumes(files:list[UploadFile]=File(...),db:Session=Depends(get
         texts=[x.extracted_text for x in db.query(ResumeSource).filter_by(user_id=user.id).all()]
         draft=extract_profile(texts);p=profile_for(db,user);current=profile_dict(p)
         for key,value in draft.items():
-            if key in ("skills","experience","education","projects","certifications"): current[key]+=[x for x in value if x not in current[key]]
-            elif value and not current.get(key): current[key]=value
+            if key == "skills":
+                current[key] = list(dict.fromkeys([*current[key], *value]))
+            elif value and not current.get(key):
+                current[key] = value
         for field,value in current.items(): setattr(p,field,json.dumps(value,ensure_ascii=False) if isinstance(value,list) else value)
+        db.flush()
+        refresh_skill_evidence(db, user.id)
         audit(db,user,"resume.upload","resume",details={"count":len(uploaded)});db.commit()
     except Exception:
         db.rollback()
@@ -178,7 +188,9 @@ async def upload_resumes(files:list[UploadFile]=File(...),db:Session=Depends(get
 @app.post("/api/match")
 def match_job(data:MatchRequest,db:Session=Depends(get_db),user:User=Depends(current_user)):
     if not data.job_description.strip(): raise HTTPException(400,"Paste a job description.")
-    profile=profile_dict(profile_for(db,user)); result=score_job(profile,data.job_description)
+    candidate, documents, projects, _ = resume_candidate(db, user.id)
+    skills = discover_skills(db, user.id, candidate, documents, projects)
+    result = match_resume(candidate, skills, data.job_description, resume_preferences(db, user.id))
     if data.resume_id:
         resume=db.query(ResumeSource).filter_by(id=data.resume_id,user_id=user.id).first()
         if not resume: raise HTTPException(404,"Resume not found.")
@@ -188,30 +200,33 @@ def match_job(data:MatchRequest,db:Session=Depends(get_db),user:User=Depends(cur
 @app.post("/api/resumes/generate")
 def generate_resume(data:MatchRequest,db:Session=Depends(get_db),user:User=Depends(current_user)):
     if not data.job_description.strip(): raise HTTPException(400,"A job description is required.")
-    p=profile_dict(profile_for(db,user)); result=score_job(p,data.job_description)
     settings = settings_for(db, user.id)
     source = db.query(ResumeSource).filter_by(id=data.resume_id,user_id=user.id).first() if data.resume_id else None
     if data.resume_id and not source:
         raise HTTPException(404, "Resume not found.")
     if not source and settings.select_resume:
         source = choose_resume(db, user.id, data.job_description, data.role)
-    filename=f"CareerPilot_{uuid.uuid4().hex[:10]}.pdf"
-    profile = prioritize_verified_profile(p, source)
-    path=build_resume_pdf(profile,data.role or "Target Role",data.company or "Company",filename,data.job_description if settings.tailor_resume else ""); content=path.read_bytes(); path.unlink(missing_ok=True)
-    key=f"users/{user.id}/generated/{filename}"; storage.put(key,content); digest=hashlib.sha256(content).hexdigest()
-    row=Artifact(user_id=user.id,kind="resume",source_resume_id=source.id if source else None,filename=filename,storage_key=key,content_hash=digest); db.add(row); db.commit()
-    return {"id":row.id,"filename":filename,"download_url":f"/api/artifacts/{row.id}/download","match":result}
+    db.execute(select(User.id).where(User.id == user.id).with_for_update()).scalar_one()
+    draft, prefs = compose_for_user(db, user.id, data.role if settings.tailor_resume else "",
+                                    data.job_description if settings.tailor_resume else "",
+                                    allow_ai=settings.tailor_resume)
+    if not settings.tailor_resume:
+        candidate, documents, projects, _ = resume_candidate(db, user.id)
+        draft.match = match_resume(candidate, discover_skills(db, user.id, candidate, documents, projects),
+                                   data.job_description, prefs)
+    artifact = create_resume_artifact(db, user.id, draft, prefs, source.id if source else None, commit=True)
+    return artifact_view(artifact) | {"match": draft.match}
 @app.get("/api/artifacts")
 def list_artifacts(kind:str="",db:Session=Depends(get_db),user:User=Depends(current_user)):
     query=db.query(Artifact).filter_by(user_id=user.id)
     if kind: query=query.filter_by(kind=kind)
     return [{"id":a.id,"kind":a.kind,"filename":a.filename,"source_resume_id":a.source_resume_id,"created_at":a.created_at.isoformat(),"download_url":f"/api/artifacts/{a.id}/download" if a.kind=="resume" else None} for a in query.order_by(Artifact.created_at.desc()).limit(100).all()]
 @app.get("/api/artifacts/{artifact_id}/download")
-def download_artifact(artifact_id:int,db:Session=Depends(get_db),user:User=Depends(current_user)):
+def download_artifact(artifact_id:int,inline:bool=False,db:Session=Depends(get_db),user:User=Depends(current_user)):
     row=db.query(Artifact).filter_by(id=artifact_id,user_id=user.id).first()
     if not row or row.kind!="resume" or not row.storage_key: raise HTTPException(404,"Artifact not found.")
     content=verified_artifact_bytes(row)
-    return RawResponse(content,media_type="application/pdf",headers={"Content-Disposition":f'attachment; filename="{row.filename}"','Cache-Control':'private, no-store'})
+    return RawResponse(content,media_type="application/pdf",headers={"Content-Disposition":f'{"inline" if inline else "attachment"}; filename="{row.filename}"','Cache-Control':'private, no-store'})
 @app.get("/api/jobs")
 def list_jobs(q:str="",db:Session=Depends(get_db),user:User=Depends(current_user)):
     query=db.query(Job)

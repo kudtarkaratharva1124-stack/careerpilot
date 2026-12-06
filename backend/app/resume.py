@@ -1,7 +1,11 @@
-import re, json
+import re
 from pathlib import Path
 from pypdf import PdfReader
 from docx import Document
+from docx.table import Table
+from docx.text.paragraph import Paragraph
+
+from .resume_data import legacy_profile, merge_resumes, parse_resume
 
 UPLOAD_DIR = Path(__file__).resolve().parent.parent / "uploads"
 UPLOAD_DIR.mkdir(exist_ok=True)
@@ -12,18 +16,21 @@ def extract_text(path: Path) -> str:
     suffix = path.suffix.lower()
     if suffix == ".pdf":
         reader = PdfReader(str(path))
-        return "\n".join(page.extract_text() or "" for page in reader.pages)
+        return "\n".join(page.extract_text(extraction_mode="layout") or "" for page in reader.pages)
     if suffix == ".docx":
         doc = Document(str(path))
-        chunks = [p.text for p in doc.paragraphs if p.text.strip()]
-        for table in doc.tables:
-            for row in table.rows:
-                chunks.append(" | ".join(cell.text.strip() for cell in row.cells))
+        chunks = []
+        for element in doc.element.body.iterchildren():
+            if element.tag.endswith("}p"):
+                paragraph = Paragraph(element, doc)
+                prefix = "• " if ("bullet" in paragraph.style.name.casefold() or
+                                  paragraph._p.xpath("./w:pPr/w:numPr")) else ""
+                chunks.append(prefix + paragraph.text)
+            elif element.tag.endswith("}tbl"):
+                for row in Table(element, doc).rows:
+                    chunks.append("  ".join(dict.fromkeys(cell.text.strip() for cell in row.cells)))
         return "\n".join(chunks)
     raise ValueError("Only PDF and DOCX files are supported.")
-
-def clean_lines(text: str):
-    return [re.sub(r"\s+", " ", x).strip(" •\t-") for x in text.splitlines() if x.strip()]
 
 KNOWN_SKILLS = [
     "Python","C++","C","SQL","Java","JavaScript","TypeScript","FastAPI","Flask",
@@ -36,45 +43,11 @@ KNOWN_SKILLS = [
     "Node.js","React","AWS","Azure","IoT"
 ]
 
-SECTION_ALIASES = {
-    "experience": ["experience","work experience","professional experience","internship"],
-    "education": ["education","academic background","qualification"],
-    "projects": ["projects","academic projects","personal projects"],
-    "certifications": ["certifications","certificates","courses"]
-}
-
 def extract_profile(texts: list[str]) -> dict:
-    combined = "\n".join(texts)
-    lines = clean_lines(combined)
-    email = next(iter(re.findall(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", combined)), "")
-    phone = next(iter(re.findall(r"(?<!\d)(?:\+?\d[\d\s().-]{8,}\d)(?!\d)", combined)), "")
-    name = ""
-    for line in lines[:12]:
-        if "@" not in line and not re.search(r"\d{5,}", line) and len(line.split()) in (2,3,4) and len(line) < 60:
-            name = line
-            break
-    skills = []
-    lower = combined.lower()
-    for skill in KNOWN_SKILLS:
-        if re.search(r"(?<![a-z0-9])" + re.escape(skill.lower()) + r"(?![a-z0-9])", lower):
-            skills.append(skill)
-    sections = {k: [] for k in SECTION_ALIASES}
-    active = None
-    for line in lines:
-        normalized = line.lower().strip(": ")
-        found = next((k for k, aliases in SECTION_ALIASES.items() if normalized in aliases), None)
-        if found:
-            active = found
-            continue
-        if active and len(line) > 2:
-            sections[active].append({"text": line, "source": "Uploaded resumes"})
-    return {
-        "full_name": name, "email": email, "phone": phone,
-        "location": "", "headline": "", "summary": "",
-        "skills": skills, "experience": sections["experience"][:30],
-        "education": sections["education"][:20], "projects": sections["projects"][:30],
-        "certifications": [x["text"] for x in sections["certifications"][:20]]
-    }
+    return legacy_profile(merge_resumes(
+        parse_resume(text, f"document:{index + 1}") for index, text in enumerate(texts)
+    ))
+
 
 def tokenize(text: str):
     return set(re.findall(r"[a-zA-Z][a-zA-Z0-9+#.-]{1,}", text.lower()))
@@ -98,49 +71,16 @@ def score_job(profile: dict, jd: str):
             "note": "Deterministic keyword overlap, not an AI judgment, ATS score, or probability of selection."}
 
 def build_resume_pdf(profile: dict, role: str, company: str, filename: str, job_description: str = "") -> Path:
-    from reportlab.lib.pagesizes import A4
-    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, HRFlowable, KeepTogether
-    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-    from reportlab.lib import colors
-    from reportlab.lib.units import mm
-    from xml.sax.saxutils import escape
+    """Compatibility entry point for callers with an existing master profile."""
+    from .resume_pdf import render_pdf
+    from .services.resumes import Evidence, ResumePreferences, Skill, compose, profile_document
 
+    candidate = profile_document(profile, True)
+    skills = [Skill(label=label, classification="EXPLICIT", confidence=1, verified=True,
+                    evidence=[Evidence(text=label, source="profile")]) for label in candidate.skills]
+    prefs = ResumePreferences()
+    draft = compose(None, 0, candidate, skills, role, job_description, prefs)
     path = GENERATED_DIR / filename
-    styles = getSampleStyleSheet()
-    styles.add(ParagraphStyle(name="Name", parent=styles["Title"], fontName="Helvetica-Bold", fontSize=19, leading=22, textColor=colors.HexColor("#172033"), spaceAfter=4))
-    styles.add(ParagraphStyle(name="Sub", parent=styles["Normal"], fontSize=8.5, leading=12, textColor=colors.HexColor("#4B5563")))
-    styles.add(ParagraphStyle(name="Section", parent=styles["Heading2"], fontSize=10, leading=13, textColor=colors.HexColor("#1D4ED8"), spaceBefore=10, spaceAfter=4))
-    styles.add(ParagraphStyle(name="BodySmall", parent=styles["BodyText"], fontSize=8.7, leading=12, spaceAfter=3))
-    story = []
-    jd_terms = tokenize(job_description)
-    def relevance(item):
-        text = item.get("text", "") if isinstance(item, dict) else str(item)
-        words = tokenize(text)
-        return len(words & jd_terms)
-    # Keep the resume factual while prioritising the most relevant verified material.
-    selected_skills = sorted(profile.get("skills", []), key=lambda x: relevance(x), reverse=True)
-    selected_experience = sorted(profile.get("experience", []), key=relevance, reverse=True)[:8]
-    selected_projects = sorted(profile.get("projects", []), key=relevance, reverse=True)[:8]
-    name = profile.get("full_name") or "Your Name"
-    story.append(Paragraph(escape(name), styles["Name"]))
-    contact = " | ".join(x for x in [profile.get("email",""), profile.get("phone",""), profile.get("location","")] if x)
-    if contact: story.append(Paragraph(escape(contact), styles["Sub"]))
-    headline = profile.get("headline") or role
-    if headline: story.append(Paragraph(escape(headline), styles["Sub"]))
-    story.append(HRFlowable(width="100%", thickness=0.7, color=colors.HexColor("#CBD5E1"), spaceBefore=7, spaceAfter=5))
-    if profile.get("summary"):
-        story += [Paragraph("PROFILE", styles["Section"]), Paragraph(escape(profile["summary"]), styles["BodySmall"])]
-    if selected_skills:
-        story += [Paragraph("CORE SKILLS", styles["Section"]), Paragraph(escape(" • ".join(selected_skills)), styles["BodySmall"])]
-    for section, title, entries in [("experience","EXPERIENCE",selected_experience),("projects","PROJECTS",selected_projects),("education","EDUCATION",profile.get("education", []))]:
-        if entries:
-            story.append(Paragraph(title, styles["Section"]))
-            for item in entries:
-                text = item.get("text","") if isinstance(item,dict) else str(item)
-                if text.strip(): story.append(Paragraph("• " + escape(text), styles["BodySmall"]))
-    if profile.get("certifications"):
-        story += [Paragraph("CERTIFICATIONS", styles["Section"]), Paragraph(escape(" • ".join(profile["certifications"])), styles["BodySmall"])]
-    doc = SimpleDocTemplate(str(path), pagesize=A4, rightMargin=17*mm, leftMargin=17*mm, topMargin=15*mm, bottomMargin=15*mm, title=f"{role} - {company}")
-    doc.build(story)
+    path.write_bytes(render_pdf(draft, prefs))
     path.chmod(0o600)
     return path

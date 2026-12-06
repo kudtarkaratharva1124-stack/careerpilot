@@ -511,3 +511,80 @@ def test_linkedin_userinfo_cannot_override_signed_subject(monkeypatch):
     with pytest.raises(oauth.ProviderError) as failure:
         oauth.linkedin_profile({"access_token": "test-access"}, {"sub": "verified-account"})
     assert failure.value.category == "userinfo_subject"
+
+
+def test_resume_workspace_owner_isolation_skill_review_and_artifact(workspace):
+    from io import BytesIO
+    from docx import Document
+    from pypdf import PdfReader
+
+    client, sessions, user_id = workspace
+    source = Path(__file__).with_name("fixtures") / "resume_example.txt"
+    doc = Document()
+    for line in source.read_text().splitlines():
+        doc.add_paragraph(line)
+    body = BytesIO()
+    doc.save(body)
+    uploaded = client.post("/api/resumes/upload", files={
+        "files": ("synthetic.docx", body.getvalue(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+    })
+    assert uploaded.status_code == 200
+    project = client.post("/api/resume-workspace/projects", json={
+        "title": "Service playground", "description": "Used Docker Compose for the service.",
+        "documentation": "The repository mentions Kubernetes.",
+        "repository": "https://github.com/example/service",
+    })
+    assert project.status_code == 200
+    state = client.get("/api/resume-workspace").json()
+    inferred = next(skill for skill in state["skills"] if skill["label"] == "Kubernetes")
+    assert inferred["classification"] == "INFERRED" and not inferred["verified"]
+    assert client.put("/api/resume-workspace/skills", json={"label":"Kubernetes","decision":"approved"}).status_code == 200
+    composed = client.post("/api/resume-workspace/drafts", json={
+        "role": "Software Engineer", "job_description": "Required skills: Python, Kubernetes, FastAPI; Preferred skills: React",
+    })
+    assert composed.status_code == 200
+    result = composed.json()
+    key = result["key"]
+    assert "Kubernetes" in result["draft"]["match"]["approved_inferred"]
+    artifact = client.post(f"/api/resume-workspace/drafts/{key}/pdf").json()
+    preview = client.get(artifact["preview_url"])
+    assert preview.status_code == 200 and preview.headers["content-disposition"].startswith("inline")
+    assert "Jordan Example" in PdfReader(BytesIO(preview.content)).pages[0].extract_text()
+    with sessions() as db:
+        row = db.get(Artifact, artifact["id"])
+        assert row.user_id == user_id and row.storage_key.startswith(f"users/{user_id}/generated/")
+    with TestClient(app, base_url=ORIGIN, headers={"Origin":ORIGIN}) as other:
+        assert other.post("/api/auth/register", json={
+            "email":"other-resume@example.com","password":"synthetic-password-1234",
+        }).status_code == 200
+        assert other.get("/api/resume-workspace").json()["projects"] == []
+        assert other.get(f"/api/resume-workspace/drafts/{key}").status_code == 404
+        assert other.get(artifact["download_url"]).status_code == 404
+
+
+def test_manual_resume_ai_remains_available_while_scheduler_is_paused(workspace, monkeypatch):
+    from app.services import resumes
+
+    client, sessions, user_id = workspace
+    monkeypatch.setenv("AUTOMATION_PAUSED", "true")
+    with sessions.begin() as db:
+        save(db, user_id, "settings", "preferences", Settings(external_ai=True, auto_prepare=True).model_dump())
+        save(db, user_id, "resume_prefs", "latest",
+             resumes.ResumePreferences(share_evidence_with_ai=True).model_dump())
+        db.scalar(select(Profile).filter_by(user_id=user_id)).skills = '["Python"]'
+    called = []
+
+    def compose_response(db, owner, settings, schema, instruction, payload, **kwargs):
+        assert owner == user_id and settings.external_ai
+        called.append(schema)
+        return resumes.CompositionAdvice(headline="Python")
+
+    monkeypatch.setattr(resumes, "advice", compose_response)
+    with sessions.begin() as db:
+        tasks.prepare_due(db, db.get(User, user_id), Settings(auto_prepare=True))
+        assert db.scalar(select(JobApplication.id)) is None
+    draft = client.post("/api/resume-workspace/drafts", json={
+        "role": "Software Developer", "job_description": "Required skills: Python",
+    })
+    assert draft.status_code == 200 and draft.json()["draft"]["ai_composed"]
+    assert called == [resumes.CompositionAdvice]

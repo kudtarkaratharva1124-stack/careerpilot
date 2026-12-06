@@ -1,0 +1,42 @@
+JORDAN EXAMPLE
+Applied Software and Robotics Engineer
+Test City, India | jordan@example.invalid | +91 1234567890 | github.com/example-workspace
+PROFESSIONAL SUMMARY
+Early-career developer building practical software and inspection tools.
+TECHNICAL SKILLS
+Languages: Python, SQL, TypeScript
+Backend: FastAPI, PostgreSQL, React
+Engineering: OpenCV, PLC, Raspberry Pi
+PROFESSIONAL EXPERIENCE
+Software Engineer — Northstar Systems                          June 2025 – Present
+• Built FastAPI endpoints to validate inventory updates and
+  recorded PostgreSQL audit events for operators.
+• Implemented Alembic database migrations and OAuth callback handling
+  for a catalog dashboard.
+Machine Learning Intern — Meridian Research                    January 2025 – May 2025
+• Developed PyTorch models to classify laboratory images and tested
+  precision and recall on annotated examples.
+• Built an OpenCV image pipeline to evaluate classification performance.
+Automation Intern — Vector Controls                            June 2024 – August 2024
+• Configured PLC alarms and used OpenCV to automate PCB inspection
+  on a bench test fixture.
+PROJECTS
+Lab Agent Workbench                            Python | LangGraph | ChromaDB
+• Built LangGraph agent workflows that route documents by type and
+  use ChromaDB embeddings for semantic retrieval.
+Inventory Operations Dashboard                 React | FastAPI | PostgreSQL
+• Built FastAPI REST endpoints and integrated PostgreSQL validation for
+  stock reconciliation and operator permissions.
+Vision Inspection Bench                        OpenCV | Raspberry Pi | PLC
+• Built OpenCV defect detection and deployed an image inspection prototype
+  with Raspberry Pi and PLC status signals.
+Image Classifier Study                         PyTorch | Python
+• Developed a PyTorch training pipeline and compared classification
+  precision and recall using annotated laboratory images.
+EDUCATION
+Example Institute of Engineering
+B.Tech, Electronics and Computer Engineering                  Expected 2027
+CGPA: 8.1
+Relevant coursework: Robotics, Image Processing, Database Systems
+CERTIFICATIONS
+Introduction to Industrial Safety

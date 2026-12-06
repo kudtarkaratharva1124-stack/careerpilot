@@ -12,3 +12,8 @@
 .form-panel dd { margin: 0 0 .55rem; overflow-wrap: anywhere; }
 .form-panel input[type="checkbox"] { width: auto; max-width: max-content; }
 .form-panel .app-row { flex-wrap: wrap; }
+
+.resume-workspace details { border-top: 1px solid #dbe3ed; padding: .65rem 0; }
+.resume-workspace summary { cursor: pointer; font-weight: 600; color: #172c46; }
+.resume-workspace fieldset { border: 1px solid #dbe3ed; margin: .55rem 0; padding: .75rem; min-width: 0; }
+.resume-preview { width: 100%; min-height: min(78vh, 58rem); border: 1px solid #dbe3ed; }
