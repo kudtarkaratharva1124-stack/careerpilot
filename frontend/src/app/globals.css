@@ -6,3 +6,9 @@
 @media(max-width:390px){.welcome-side{display:none}.welcome{min-height:220px}.stats{gap:7px}.stat span{font-size:9px}}
 .auth-shell{min-height:100vh;display:grid;place-items:center;padding:20px;background:#f7f8fa}.auth-card{width:min(430px,100%);display:grid;gap:15px;background:white;padding:32px;border:1px solid var(--line);border-radius:15px;box-shadow:0 12px 50px #1720330b}.auth-card>b{font:800 20px Manrope}.auth-card h1{font:700 24px Manrope;margin:8px 0 0}.auth-card p{font-size:12px;color:var(--muted);margin:0}.auth-card label{display:grid;gap:7px;font-size:11px;font-weight:700}.auth-card input,.field select{height:40px;border:1px solid #e1e5ec;border-radius:7px;padding:0 11px;background:white}.auth-switch{border:0;background:transparent;color:var(--blue);font-size:10px;padding:5px}.check-item input{width:16px;height:16px}
 .job-description{white-space:pre-wrap;max-height:280px;overflow:auto;background:#f8f9fb;border:1px solid var(--line);border-radius:8px;padding:12px;font:11px/1.6 'DM Sans',sans-serif;color:#45516a}
+
+.automation-copy { white-space: pre-wrap; overflow-wrap: anywhere; }
+.form-panel dt { font-weight: 600; }
+.form-panel dd { margin: 0 0 .55rem; overflow-wrap: anywhere; }
+.form-panel input[type="checkbox"] { width: auto; max-width: max-content; }
+.form-panel .app-row { flex-wrap: wrap; }

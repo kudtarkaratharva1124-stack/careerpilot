@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from fastapi.responses import Response as RawResponse
 from sqlalchemy.orm import Session
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from .db import Base, engine, get_db
 from .models import User, ResumeSource, Profile, JobApplication, Job, Artifact, Approval, Submission, Preference, AuditLog, Notification, AuthSession, AuthThrottle
@@ -14,6 +14,11 @@ from .schemas import ProfileUpdate, MatchRequest, ApplicationCreate, Application
 from .resume import extract_text, extract_profile, score_job, build_resume_pdf
 from .security import hash_password, verify_password, set_session, current_user, revoke_session
 from .services.storage import storage
+from .services.oauth import router as integration_router
+from .services.workspace import router as automation_router
+from .services.automation import (candidate_profile, choose_resume, describe_match, normalize_url,
+                                  prioritize_verified_profile, profile_fingerprint, save, settings_for)
+from .services.applications import app_row, prepare_application
 from .connectors.public_boards import CONNECTORS
 from .connectors.base import JobListing
 
@@ -37,6 +42,8 @@ class OriginGuard(BaseHTTPMiddleware):
         if request.url.path.startswith("/api/"): response.headers["Cache-Control"]="private, no-store"
         return response
 app.add_middleware(OriginGuard)
+app.include_router(integration_router)
+app.include_router(automation_router)
 
 def profile_dict(p):
     return {"full_name":p.full_name,"email":p.email,"phone":p.phone,"location":p.location,"headline":p.headline,"summary":p.summary,"skills":json.loads(p.skills or "[]"),"experience":json.loads(p.experience or "[]"),"education":json.loads(p.education or "[]"),"projects":json.loads(p.projects or "[]"),"certifications":json.loads(p.certifications or "[]")}
@@ -47,7 +54,6 @@ def profile_for(db,user):
     return p
 def audit(db,user,action,typ,obj="",details=None):
     db.add(AuditLog(user_id=user.id,action=action,object_type=typ,object_id=str(obj),details=json.dumps(details or {})))
-def app_row(r): return {"id":r.id,"company":r.company,"role":r.role,"location":r.location,"job_url":r.job_url,"status":r.status,"match_score":r.match_score,"resume_filename":r.resume_filename,"answers":json.loads(r.answers or "{}"),"cover_letter":r.cover_letter,"created_at":r.created_at.isoformat()}
 def snapshot_for(row): return {"job_id":row.job_id,"job_url":row.job_url,"company":row.company,"role":row.role,"job_description":row.job_description,"resume_filename":row.resume_filename,"resume_hash":row.resume_hash,"answers":json.loads(row.answers or "{}"),"cover_letter":row.cover_letter}
 def invalidate_approval(db,row,user):
     for a in db.query(Approval).filter(Approval.user_id==user.id,Approval.application_id==row.id,Approval.state.in_(["pending","approved"])).all(): a.state="invalidated"
@@ -111,6 +117,7 @@ def read_profile(db:Session=Depends(get_db),user:User=Depends(current_user)): re
 def update_profile(data:ProfileUpdate,db:Session=Depends(get_db),user:User=Depends(current_user)):
     p=profile_for(db,user)
     for field,value in data.model_dump().items(): setattr(p,field,json.dumps(value,ensure_ascii=False) if isinstance(value,(list,dict)) else value)
+    save(db, user.id, "profile_review", "latest", {"fingerprint": profile_fingerprint(candidate_profile(p))})
     invalidate_for_profile_change(db,user); db.commit(); return profile_dict(p)
 def invalidate_for_profile_change(db,user):
     for row in db.query(JobApplication).filter_by(user_id=user.id).all(): invalidate_approval(db,row,user)
@@ -170,17 +177,24 @@ def match_job(data:MatchRequest,db:Session=Depends(get_db),user:User=Depends(cur
     if data.resume_id:
         resume=db.query(ResumeSource).filter_by(id=data.resume_id,user_id=user.id).first()
         if not resume: raise HTTPException(404,"Resume not found.")
-    result.update({"eligibility":{"status":"needs_review","note":"Review location, work authorization, seniority and required qualifications manually."},"selected_resume_id":data.resume_id,"resume_selection":"Selected by user" if data.resume_id else "No source resume selected"})
+    chosen = choose_resume(db, user.id, data.job_description, data.role) if not data.resume_id and settings_for(db, user.id).select_resume else None
+    result.update({"eligibility":{"status":"needs_review","note":"Review location, work authorization, seniority and required qualifications manually."},"selected_resume_id":data.resume_id or (chosen.id if chosen else None),"resume_selection":"Selected by user" if data.resume_id else "Selected by profile relevance" if chosen else "No source resume selected"})
     return result
 @app.post("/api/resumes/generate")
 def generate_resume(data:MatchRequest,db:Session=Depends(get_db),user:User=Depends(current_user)):
     if not data.job_description.strip(): raise HTTPException(400,"A job description is required.")
     p=profile_dict(profile_for(db,user)); result=score_job(p,data.job_description)
-    if data.resume_id and not db.query(ResumeSource).filter_by(id=data.resume_id,user_id=user.id).first(): raise HTTPException(404,"Resume not found.")
+    settings = settings_for(db, user.id)
+    source = db.query(ResumeSource).filter_by(id=data.resume_id,user_id=user.id).first() if data.resume_id else None
+    if data.resume_id and not source:
+        raise HTTPException(404, "Resume not found.")
+    if not source and settings.select_resume:
+        source = choose_resume(db, user.id, data.job_description, data.role)
     filename=f"CareerPilot_{uuid.uuid4().hex[:10]}.pdf"
-    path=build_resume_pdf(p,data.role or "Target Role",data.company or "Company",filename,data.job_description); content=path.read_bytes(); path.unlink(missing_ok=True)
+    profile = prioritize_verified_profile(p, source)
+    path=build_resume_pdf(profile,data.role or "Target Role",data.company or "Company",filename,data.job_description if settings.tailor_resume else ""); content=path.read_bytes(); path.unlink(missing_ok=True)
     key=f"users/{user.id}/generated/{filename}"; storage.put(key,content); digest=hashlib.sha256(content).hexdigest()
-    row=Artifact(user_id=user.id,kind="resume",source_resume_id=data.resume_id,filename=filename,storage_key=key,content_hash=digest); db.add(row); db.commit()
+    row=Artifact(user_id=user.id,kind="resume",source_resume_id=source.id if source else None,filename=filename,storage_key=key,content_hash=digest); db.add(row); db.commit()
     return {"id":row.id,"filename":filename,"download_url":f"/api/artifacts/{row.id}/download","match":result}
 @app.get("/api/artifacts")
 def list_artifacts(kind:str="",db:Session=Depends(get_db),user:User=Depends(current_user)):
@@ -202,8 +216,7 @@ def list_jobs(q:str="",db:Session=Depends(get_db),user:User=Depends(current_user
 def job_detail(job_id:int,db:Session=Depends(get_db),user:User=Depends(current_user)):
     job=db.query(Job).filter_by(id=job_id).first()
     if not job: raise HTTPException(404,"Job not found.")
-    match=score_job(profile_dict(profile_for(db,user)),job.description)
-    match["eligibility"]={"status":"needs_review","note":"Review work authorization, location, seniority and required qualifications manually."}
+    match=describe_match(db,user.id,profile_dict(profile_for(db,user)),job,settings_for(db,user.id))
     return {"id":job.id,"source":job.source,"company":job.company,"role":job.role,"location":job.location,"url":job.url,"description":job.description,"remote":job.remote,"match":match}
 @app.post("/api/jobs/discover")
 def discover(data:DiscoverRequest,db:Session=Depends(get_db),user:User=Depends(current_user)):
@@ -230,15 +243,27 @@ def create_application(data:ApplicationCreate,db:Session=Depends(get_db),user:Us
     row=JobApplication(user_id=user.id,**data.model_dump(exclude={"answers"}),answers=json.dumps(data.answers));db.add(row);db.commit();db.refresh(row);return app_row(row)
 @app.post("/api/applications/prepare")
 def prepare(data:PrepareRequest,db:Session=Depends(get_db),user:User=Depends(current_user)):
-    p=profile_dict(profile_for(db,user)); result=score_job(p,data.job_description)
-    if data.resume_id and not db.query(ResumeSource).filter_by(id=data.resume_id,user_id=user.id).first(): raise HTTPException(404,"Resume not found.")
-    if data.job_id and not db.query(Job).filter_by(id=data.job_id).first(): raise HTTPException(404,"Job not found.")
-    filename=f"CareerPilot_{uuid.uuid4().hex[:10]}.pdf"; path=build_resume_pdf(p,data.role or "Target Role",data.company or "Company",filename,data.job_description); raw=path.read_bytes();path.unlink(missing_ok=True);key=f"users/{user.id}/generated/{filename}";storage.put(key,raw)
-    artifact=Artifact(user_id=user.id,kind="resume",source_resume_id=data.resume_id,filename=filename,storage_key=key,content_hash=hashlib.sha256(raw).hexdigest());db.add(artifact);db.flush()
-    row=JobApplication(user_id=user.id,job_id=data.job_id,company=data.company,role=data.role,location=data.location,job_url=data.job_url,job_description=data.job_description,match_score=result["score"],status="Draft",resume_filename=filename,resume_hash=artifact.content_hash,answers=json.dumps(data.answers));db.add(row);db.flush()
-    cover=f"Dear Hiring Team,\n\nI am applying for {data.role or 'the role'} at {data.company or 'your organization'}. My verified profile includes experience with {', '.join(result['matched_skills']) or 'the skills recorded in my profile'}. I would welcome the opportunity to discuss how my documented experience fits this role.\n\nSincerely,\n{p.get('full_name') or 'Your Name'}"
-    row.cover_letter=cover
-    coverrow=Artifact(user_id=user.id,kind="cover_letter",filename="Cover letter.txt",storage_key="",content_hash=hashlib.sha256(cover.encode()).hexdigest(),content=cover);db.add(coverrow);audit(db,user,"application.prepare","application",row.id);db.commit();return {"application":app_row(row),"resume":{"id":artifact.id,"filename":filename,"download_url":f"/api/artifacts/{artifact.id}/download"},"cover_letter":cover,"match":result,"answers":data.answers}
+    db.execute(select(User.id).where(User.id == user.id).with_for_update()).scalar_one()
+    settings = settings_for(db, user.id)
+    if settings.prevent_duplicate_applications and (data.job_url or data.job_id):
+        urls = {data.job_url.rstrip("/"), data.job_url.rstrip("/") + "/"} if data.job_url else set()
+        try:
+            urls.add(normalize_url(data.job_url))
+        except ValueError:
+            pass
+        prior = db.scalar(select(JobApplication.id).where(
+            JobApplication.user_id == user.id,
+            or_(JobApplication.job_url.in_(urls), JobApplication.job_id == data.job_id if data.job_id else False),
+        ).limit(1))
+        if prior:
+            raise HTTPException(409, "An application for this job is already tracked.")
+    if settings.select_resume and not data.resume_id:
+        selected = choose_resume(db, user.id, data.job_description, data.role)
+        if selected:
+            data = data.model_copy(update={"resume_id": selected.id})
+    return prepare_application(data, db, user, tailored=settings.tailor_resume, cover_enabled=settings.cover_letter)
+
+
 @app.get("/api/applications")
 def list_applications(db:Session=Depends(get_db),user:User=Depends(current_user)):
     return [app_row(r) for r in db.query(JobApplication).filter_by(user_id=user.id).order_by(JobApplication.created_at.desc()).all()]
@@ -258,7 +283,7 @@ def update_application_draft(application_id:int,data:ApplicationDraftUpdate,db:S
 def update_application(application_id:int,data:ApplicationUpdate,db:Session=Depends(get_db),user:User=Depends(current_user)):
     row=db.query(JobApplication).filter_by(id=application_id,user_id=user.id).first()
     if not row: raise HTTPException(404,"Application not found.")
-    row.status=data.status;invalidate_approval(db,row,user);db.commit();return {"id":row.id,"status":row.status}
+    row.status=data.status;invalidate_approval(db,row,user);audit(db,user,"application.status_confirmed","application",row.id,{"status":row.status});db.commit();return {"id":row.id,"status":row.status}
 @app.put("/api/applications/{application_id}/content")
 def edit_application(application_id:int,data:PrepareRequest,db:Session=Depends(get_db),user:User=Depends(current_user)):
     row=db.query(JobApplication).filter_by(id=application_id,user_id=user.id).first()
