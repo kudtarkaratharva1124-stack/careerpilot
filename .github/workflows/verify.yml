@@ -41,7 +41,7 @@ jobs:
       - run: python -m pip install -r requirements.txt
       - name: Run backend tests with disposable databases
         env:
-          DATABASE_URL: sqlite:///:memory:
+          DATABASE_URL: 'sqlite:///:memory:'
           SESSION_SECRET: synthetic-ci-session-secret-at-least-32-characters
           STORAGE_REQUIRE_S3: 'false'
           TEST_PREFERENCES_POSTGRES_URL: postgresql+psycopg://postgres:synthetic-ci-password@127.0.0.1:5432/postgres
