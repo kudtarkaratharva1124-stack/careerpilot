@@ -116,3 +116,12 @@ git push -u origin feature/complete-career-automation
 ```
 
 A 30-day month has 1,440 scheduled ticks. Budget about 1,440 hosted-runner minutes if every run bills for one minute, or 2,880 at two minutes per run. Manual retries and slower cycles add usage. Check the repository plan and budget before enabling it. External AI defaults to off. The default cap upon opt-in is five requests per account per local day, or at most 150 during a 30-day month before cache savings. Actual charges depend on provider, selected model, token use and current plan. Existing Render, Neon and R2 usage remains subject to their service quotas. [GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
+
+### LinkedIn connection diagnostics
+
+Keep `AUTOMATION_PAUSED=true` in Render and GitHub Actions during the connection smoke test. Confirm the Render Start Command includes `--no-access-log` so callback query strings are excluded. The API also suppresses Uvicorn access entries for integration callbacks if access logging is enabled. Check that any hosting proxy or telemetry excludes callback query strings too.
+
+1. Verify the existing LinkedIn client ID and secret belong to the same app. Under **Auth → Authorized redirect URLs**, verify `https://careerpilot-0yj3.onrender.com/api/integrations/linkedin/callback` exactly. Begin a fresh connection after deployment with the publishing permission checkbox cleared. Test that permission separately once account linking works and Share on LinkedIn is available.
+2. If connection fails, copy only the diagnostic reference displayed by CareerPilot. In **Render → careerpilot API web service → Logs**, filter for `oauth_callback` and that reference. Share only the `provider`, `reference`, `stage`, `outcome`, `category`, and `upstream_status` fields. Avoid copying the callback URL or raw hosting request entries.
+3. A successful connection reaches `stage=persistence outcome=ok` followed by `stage=redirect outcome=connected`. An exchange failure with `invalid_client` points to the client credentials. `invalid_grant` can indicate an expired or reused code or a redirect URI mismatch. `jwks`, `id_token`, `userinfo` and `persistence` failures identify the subsequent checks independently. A callback without parameters should still return HTTP 400.
+4. For scripts or callbacks issued before the hotfix, restart the OAuth connection from Integrations so it uses the current flow. A test connection requires no publishing or scheduler run.

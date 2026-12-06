@@ -6,7 +6,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from fastapi.responses import Response as RawResponse
 from sqlalchemy.orm import Session
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from .db import Base, engine, get_db
 from .models import User, ResumeSource, Profile, JobApplication, Job, Artifact, Approval, Submission, Preference, AuditLog, Notification, AuthSession, AuthThrottle
@@ -50,7 +52,10 @@ def profile_dict(p):
 def profile_for(db,user):
     p=db.query(Profile).filter_by(user_id=user.id).first()
     if not p:
-        p=Profile(user_id=user.id); db.add(p); db.commit(); db.refresh(p)
+        insert = postgres_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+        db.execute(insert(Profile).values(user_id=user.id).on_conflict_do_nothing(index_elements=[Profile.user_id]))
+        db.commit()
+        p = db.query(Profile).filter_by(user_id=user.id).one()
     return p
 def audit(db,user,action,typ,obj="",details=None):
     db.add(AuditLog(user_id=user.id,action=action,object_type=typ,object_id=str(obj),details=json.dumps(details or {})))
@@ -336,14 +341,46 @@ def submit(application_id:int,data:SubmissionRequest,db:Session=Depends(get_db),
         if replay: return {"id":replay.id,"state":replay.state,"mechanism":replay.mechanism,"message":"This application already has a submission handoff recorded."}
         raise HTTPException(409,"Submission idempotency key was already used.")
     return {"id":submission.id,"state":submission.state,"application_url":row.job_url,"message":"Review the exact approved materials, then submit on the employer's official site."}
+DEFAULT_PREFERENCES = {
+    "notifications": {"email": False, "in_app": True},
+    "reminders": True,
+    "job_search": {"enabled": False, "boards": []},
+}
+
+
+def merge_preferences(current, patch):
+    merged = dict(current)
+    for key, value in patch.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = merge_preferences(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
 @app.get("/api/preferences")
-def get_preferences(db:Session=Depends(get_db),user:User=Depends(current_user)):
-    p=db.get(Preference,user.id);return json.loads(p.config) if p else {"notifications":{"email":False,"in_app":True},"reminders":True,"job_search":{"enabled":False,"boards":[]}}
+def get_preferences(db: Session = Depends(get_db), user: User = Depends(current_user)):
+    row = db.get(Preference, user.id)
+    return merge_preferences(DEFAULT_PREFERENCES, json.loads(row.config)) if row else DEFAULT_PREFERENCES
+
+
 @app.put("/api/preferences")
-def update_preferences(config:dict,db:Session=Depends(get_db),user:User=Depends(current_user)):
-    row=db.get(Preference,user.id)
-    if not row: row=Preference(user_id=user.id);db.add(row)
-    row.config=json.dumps(config);db.commit();return config
+def update_preferences(config: dict, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    insert = postgres_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+    statement = insert(Preference).values(user_id=user.id, config=json.dumps(DEFAULT_PREFERENCES))
+    # The upsert acquires the row lock (PostgreSQL) or writer lock (SQLite)
+    # before reading the current document. Hold it through the merged write.
+    prior = db.scalar(statement.on_conflict_do_update(
+        index_elements=[Preference.user_id], set_={"config": Preference.config},
+    ).returning(Preference.config))
+    merged = merge_preferences(merge_preferences(DEFAULT_PREFERENCES, json.loads(prior)), config)
+    db.execute(update(Preference).where(Preference.user_id == user.id).values(
+        config=json.dumps(merged), updated_at=datetime.now(timezone.utc),
+    ))
+    db.commit()
+    return merged
+
+
 @app.get("/api/notifications")
 def notifications(db:Session=Depends(get_db),user:User=Depends(current_user)):
     rows=db.query(Notification).filter_by(user_id=user.id).order_by(Notification.created_at.desc()).limit(100).all();return [{"id":r.id,"kind":r.kind,"title":r.title,"body":r.body,"application_id":r.application_id,"job_id":r.job_id,"read":r.read_at is not None,"created_at":r.created_at.isoformat()} for r in rows]
