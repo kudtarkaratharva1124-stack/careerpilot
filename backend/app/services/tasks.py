@@ -14,7 +14,6 @@ from ..models import Job, JobApplication, Profile, User
 from ..schemas import PrepareRequest
 from .automation import (candidate_profile, claim_notice, day_key, describe_match, digest, get_record,
                          globally_paused, load, profile_fingerprint, records, save, settings_for, time_now)
-from .ai import augment_match
 from .mail import send_summary, sync_mail
 from .oauth import ProviderError
 from .social import publish_due, schedule_default
@@ -55,9 +54,11 @@ def scheduler_sessions(factory):
 
 
 def prepare_due(db, user, settings):
-    if not settings.auto_prepare or not settings.daily_preparations:
+    if globally_paused(db) or not settings.auto_prepare or not settings.daily_preparations:
         return
     from .applications import prepare_application
+    from .resume_workspace import candidate
+    from .resumes import conflicts, discover_skills, match_resume, preferences as resume_preferences
 
     today = day_key(settings)
     used = load(get_record(db, user.id, "prep_budget", today)).get("count", 0)
@@ -71,6 +72,15 @@ def prepare_due(db, user, settings):
                      "Review your profile before automated drafts",
                      "Save your reviewed profile after uploading resumes so new drafts use confirmed facts.")
         return
+    resume, documents, projects, _ = candidate(db, user.id)
+    prefs = resume_preferences(db, user.id)
+    if not prefs.auto_tailor:
+        return
+    if conflicts(resume):
+        claim_notice(db, user.id, settings, "resume_conflict", "application-preparation",
+                     "Review competing resume facts", "Resolve the source conflicts in Tailored Resumes before scheduling drafts.")
+        return
+    skills = discover_skills(db, user.id, resume, documents, projects)
     candidates = []
     for row in records(db, user.id, "private_job", 25):
         data = load(row)
@@ -93,10 +103,9 @@ def prepare_due(db, user, settings):
                 JobApplication.job_id == job.id if job.id else False),
         ).limit(1)):
             continue
-        match = describe_match(db, user.id, profile, job, settings)
-        if isinstance(job, Job) and match["eligible_for_preparation"]:
-            match = augment_match(db, user.id, settings, match, job.description)
-        if not match["eligible_for_preparation"] or (settings.select_resume and not match["selected_resume_id"]):
+        scored = match_resume(resume, skills, job.description, prefs)
+        match = describe_match(db, user.id, profile, job, settings, scored=scored)
+        if not match["eligible_for_preparation"]:
             continue
         answers = {}
         if match["matched_skills"]:
@@ -107,7 +116,8 @@ def prepare_due(db, user, settings):
             job_id=job.id, role=job.role[:255], company=job.company[:255],
             location=job.location[:255], job_url=job.url[:1000], job_description=job.description[:100000],
             resume_id=match["selected_resume_id"], answers=answers,
-        ), db, user, tailored=settings.tailor_resume, cover_enabled=settings.cover_letter, commit=False)
+        ), db, user, tailored=settings.tailor_resume, cover_enabled=settings.cover_letter, commit=False,
+                                      allow_ai=isinstance(job, Job))
         application_id = result["application"]["id"]
         db.get(JobApplication, application_id).match_score = match["score"]
         save(db, user.id, "prepared_job", fingerprint, {"application_id": application_id})

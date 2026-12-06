@@ -2,14 +2,13 @@
 
 import hashlib
 import json
-from uuid import uuid4
 
 from fastapi import HTTPException
 from sqlalchemy import select
 
 from ..models import Artifact, AuditLog, Job, JobApplication, Profile, ResumeSource
-from ..resume import build_resume_pdf, score_job
-from .automation import candidate_profile, prioritize_verified_profile
+from ..resume import score_job
+from .automation import candidate_profile
 
 
 def app_row(row):
@@ -22,7 +21,7 @@ def app_row(row):
     }
 
 
-def prepare_application(data, db, user, *, tailored=True, cover_enabled=True, commit=True):
+def prepare_application(data, db, user, *, tailored=True, cover_enabled=True, commit=True, allow_ai=True):
     # Load storage only for the task that actually writes the private PDF.
     from .storage import storage
 
@@ -33,22 +32,15 @@ def prepare_application(data, db, user, *, tailored=True, cover_enabled=True, co
         raise HTTPException(404, "Resume not found.")
     if data.job_id and not db.get(Job, data.job_id):
         raise HTTPException(404, "Job not found.")
-    filename = f"CareerPilot_{uuid4().hex[:10]}.pdf"
-    verified = prioritize_verified_profile(profile, source)
-    path = build_resume_pdf(verified, data.role or "Target Role", data.company or "Company",
-                            filename, data.job_description if tailored else "")
-    try:
-        raw = path.read_bytes()
-    finally:
-        path.unlink(missing_ok=True)
+    from .resume_workspace import compose_for_user, create_resume_artifact
 
-    key = f"users/{user.id}/generated/{filename}"
+    draft, prefs = compose_for_user(db, user.id, data.role if tailored else "",
+                                    data.job_description if tailored else "", allow_ai=allow_ai and tailored)
+    artifact = create_resume_artifact(db, user.id, draft, prefs, data.resume_id)
+    filename, key = artifact.filename, artifact.storage_key
+    if tailored:
+        result = draft.match
     try:
-        storage.put(key, raw)
-        artifact = Artifact(user_id=user.id, kind="resume", source_resume_id=data.resume_id,
-                            filename=filename, storage_key=key, content_hash=hashlib.sha256(raw).hexdigest())
-        db.add(artifact)
-        db.flush()
         cover = ""
         if cover_enabled:
             company = data.company or "your organization"

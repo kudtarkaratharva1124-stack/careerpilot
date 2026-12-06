@@ -163,3 +163,15 @@ npm run lint
 npx tsc --noEmit
 npm run build
 ```
+
+## Resume workspace
+
+Open **Tailored Resumes** to review evidence from the resumes on your account, add project or work details, review skills and compose a draft for a job. Existing PDF and DOCX uploads are parsed independently, including uploads made before this upgrade. Where the documents disagree, choose the verified value in **Knowledge base**. Scheduled preparation waits for factual conflicts to be resolved and for the existing master-profile review.
+
+The workspace separates explicit skills, directly supported skills, inferred skills that require approval, and missing job requirements. Matching estimates coverage of identified required skills and reports preferred skills separately. A match is an estimate, not an ATS guarantee. Links to repositories are saved as references. You can load a text README or paste supporting documentation; the application does not fetch or execute repository code.
+
+The professional A4 template balances legibility and page count. A one-page preference tries a compact layout; longer resumes can flow onto additional pages without dropping entries. You can edit a draft, regenerate one section, rearrange sections, preview the private PDF and download it. Changes to a draft do not rewrite existing generated artifacts or alter the resume attached to an application.
+
+No new environment variables, paid services, or database migration are needed. The workspace uses the existing account-scoped automation records at Alembic head `0007_automation` and the existing private artifact store. External composition requires both the account's **external AI** setting in Automation and the **selected evidence** opt-in in Resume preferences. It uses the configured provider, model, cache, and daily request budget. CareerPilot sends job text and bounded, privacy-filtered snippets of candidate-attested evidence. Repository files and raw uploaded resumes stay out of the provider request. Deterministic composition remains available without a provider.
+
+To test locally, start the usual FastAPI and Next.js development servers with a disposable SQLite database, upload synthetic resumes, then review evidence, compose a draft and download its PDF. Run the backend suite with `python -m pytest -q` from `backend/` and the existing frontend lint, type-check, and build commands. Keep production automation paused during rollout and verify the resume flow using a designated test account before considering any change to the pause.
