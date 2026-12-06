@@ -2,21 +2,19 @@ services:
   - type: web
     name: careerpilot-api
     runtime: python
+    plan: free
     rootDir: backend
     buildCommand: pip install -r requirements.txt
-    preDeployCommand: alembic upgrade head
-    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --no-access-log
     envVars:
       - key: DATABASE_URL
-        fromDatabase:
-          name: careerpilot-postgres
-          property: connectionString
+        sync: false
       - key: AUTO_CREATE_SCHEMA
         value: "false"
       - key: COOKIE_SECURE
         value: "true"
       - key: SESSION_SECRET
-        generateValue: true
+        sync: false
       - key: CORS_ORIGINS
         sync: false
       - key: STORAGE_REQUIRE_S3
@@ -25,33 +23,9 @@ services:
         sync: false
       - key: S3_REGION
         sync: false
-  - type: worker
-    name: careerpilot-worker
-    runtime: python
-    rootDir: backend
-    buildCommand: pip install -r requirements.txt
-    startCommand: python -m app.worker
-    envVars:
-      - key: DATABASE_URL
-        fromDatabase:
-          name: careerpilot-postgres
-          property: connectionString
-      - key: SESSION_SECRET
-        fromService:
-          type: web
-          name: careerpilot-api
-          envVarKey: SESSION_SECRET
-      - key: S3_BUCKET
-        fromService:
-          type: web
-          name: careerpilot-api
-          envVarKey: S3_BUCKET
-      - key: S3_REGION
-        fromService:
-          type: web
-          name: careerpilot-api
-          envVarKey: S3_REGION
-databases:
-  - name: careerpilot-postgres
-    databaseName: careerpilot
-    user: careerpilot
+      - key: S3_ENDPOINT_URL
+        sync: false
+      - key: AWS_ACCESS_KEY_ID
+        sync: false
+      - key: AWS_SECRET_ACCESS_KEY
+        sync: false

@@ -179,7 +179,7 @@ def test_daemon_keeps_apscheduler_mode(monkeypatch):
     assert worker.main([]) == 0
     assert calls == [
         ("timezone", "UTC"),
-        ("interval", {"args": [60], "minutes": 60, "max_instances": 1, "coalesce": True}),
+        ("interval", {"args": [60], "minutes": 30, "max_instances": 1, "coalesce": True}),
         60,
         "started",
     ]
