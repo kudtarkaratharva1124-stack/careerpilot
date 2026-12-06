@@ -53,8 +53,12 @@ export function IntegrationsPanel() {
   const [outcome,setOutcome]=useState("");
   useEffect(()=>{
     const timer=window.setTimeout(()=>{
-      const result=new URLSearchParams(window.location.search).get("connection");
-      if(result==="failed") setOutcome("Authorization was declined or could not be verified. Try reconnecting.");
+      const params=new URLSearchParams(window.location.search);
+      const reference=params.get("reference")||"";
+      if(params.get("connection")==="failed") {
+        const suffix=/^[a-f0-9]{16}$/.test(reference)?` Diagnostic reference: ${reference}.`:"";
+        setOutcome("The connection could not be completed. Try reconnecting."+suffix);
+      }
     },0);
     return ()=>window.clearTimeout(timer);
   },[]);

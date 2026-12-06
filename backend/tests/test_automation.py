@@ -1,5 +1,6 @@
 from datetime import timedelta
 import json
+import logging
 import os
 from pathlib import Path
 import subprocess
@@ -71,19 +72,31 @@ def test_oauth_callback_uses_bound_account_without_cookie_and_rejects_replay(wor
         assert oauth.GMAIL_SEND not in authorization["scope"][0]
     private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     now = time_now()
-    claims = {"sub":"test-member","name":"Test member","nonce":authorization["nonce"][0],
-              "aud":provider+"-client","iss":oauth.ENDPOINTS[provider][3],
+    claims = {"sub":"test-member","aud":provider+"-client",
+              "iss":"https://www.linkedin.com/oauth" if provider == "linkedin" else "https://accounts.google.com",
               "iat":now,"exp":now+timedelta(minutes=5)}
+    if provider == "google":
+        claims["nonce"] = authorization["nonce"][0]
+        claims["name"] = "Test member"
+    else:
+        assert "nonce" not in authorization
     token = jwt.encode(claims, private, algorithm="RS256", headers={"kid":"test-key"})
     jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(private.public_key())) | {"kid":"test-key"}
 
     def mocked(method, url, **kwargs):
+        if url == "https://api.linkedin.com/v2/userinfo":
+            assert kwargs["headers"] == {"Authorization": "Bearer access-value"}
+            return {"sub":"test-member","name":"Test member","picture":"https://media.licdn.com/profile.jpg"}
         if method == "GET":
             return {"keys":[jwk]}
+        assert kwargs["data"]["redirect_uri"] == authorization["redirect_uri"][0]
         if provider == "google":
             assert kwargs["data"]["code_verifier"]
-        return {"access_token":"access-value","refresh_token":"refresh-value",
-                "expires_in":3600,"id_token":token,"scope":authorization["scope"][0]}
+            return {"access_token":"access-value","refresh_token":"refresh-value",
+                    "expires_in":3600,"id_token":token,"scope":authorization["scope"][0]}
+        assert url == "https://www.linkedin.com/oauth/v2/accessToken"
+        return {"access_token":"access-value","expires_in":5184000,"id_token":token,
+                "scope":"openid%20profile%20w_member_social"}
 
     monkeypatch.setattr(oauth, "provider_json", mocked)
     params = {"code":"test-code","state":authorization["state"][0]}
@@ -97,6 +110,9 @@ def test_oauth_callback_uses_bound_account_without_cookie_and_rejects_replay(wor
         row = db.get(Integration, (user_id, provider))
         assert row and "access-value" not in row.encrypted_tokens
         assert oauth.read_tokens(row)["access_token"] == "access-value"
+        assert row.name == "Test member"
+        if provider == "linkedin":
+            assert row.scopes == "openid profile w_member_social"
         assert db.scalar(select(OAuthTransaction)) is None
     assert "access-value" not in client.get("/api/integrations").text
 
@@ -442,3 +458,56 @@ def test_provider_json_accepts_gzip_responses(monkeypatch):
 
     monkeypatch.setattr(oauth.httpx, "Client", mock_client)
     assert oauth.provider_json("GET", "https://example.com/test") == {"synthetic": "ok"}
+
+
+def test_linkedin_failure_diagnostics_are_redacted(workspace, monkeypatch, caplog):
+    client, _, _ = workspace
+    start = client.post("/api/integrations/linkedin/connect", json={})
+    state = parse_qs(urlparse(start.json()["authorization_url"]).query)["state"][0]
+    code = "sensitive-test-authorization-code"
+    monkeypatch.setattr(oauth, "provider_request", lambda *args, **kwargs: httpx.Response(
+        400, json={"error": "invalid_grant", "error_description": "private-person@example.com " + code},
+    ))
+    with caplog.at_level(logging.INFO):
+        result = client.get("/api/integrations/linkedin/callback", params={"state": state, "code": code},
+                            follow_redirects=False)
+        access_logger = logging.getLogger("uvicorn.access")
+        access_logger.info('%s - "%s %s HTTP/%s" %d', "client", "GET",
+                           f"/api/integrations/linkedin/callback?code={code}&state={state}", "1.1", 303)
+        access_logger.info('%s - "%s %s HTTP/%s" %d', "client", "GET", "/api/health", "1.1", 200)
+    params = parse_qs(urlparse(result.headers["location"]).query)
+    assert result.status_code == 303 and params["connection"] == ["failed"]
+    reference = params["reference"][0]
+    oauth_logs = [record.getMessage() for record in caplog.records if record.name == oauth.logger.name]
+    assert any(f"reference={reference} stage=token_exchange outcome=failed category=invalid_grant upstream_status=400"
+               in line for line in oauth_logs)
+    assert all(item not in "\n".join(oauth_logs) for item in (code, state, "private-person@example.com"))
+    access_logs = [record.getMessage() for record in caplog.records if record.name == "uvicorn.access"]
+    assert len(access_logs) == 1 and "/api/health" in access_logs[0]
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ({"iss": "https://different.invalid"}, "issuer"),
+    ({"aud": "wrong-client"}, "audience"),
+    ({"exp": 1}, "expired_id_token"),
+    ({"nonce": "different"}, "nonce"),
+    ({"at_hash": "wrong"}, "access_token_binding"),
+])
+def test_linkedin_identity_rejects_incorrect_binding(monkeypatch, change, reason):
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    now = time_now()
+    claims = {"iss": "https://www.linkedin.com/oauth", "aud": "test-client", "sub": "test-subject",
+              "iat": now, "exp": now + timedelta(minutes=5)} | change
+    token = jwt.encode(claims, key, algorithm="RS256", headers={"kid": "fixture-key"})
+    jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key())) | {"kid": "fixture-key"}
+    monkeypatch.setattr(oauth, "provider_json", lambda *a, **kw: {"keys": [jwk]})
+    with pytest.raises(oauth.ProviderError) as failure:
+        oauth.decode_identity("linkedin", "test-client", token, "", "test-access")
+    assert failure.value.category == reason
+
+
+def test_linkedin_userinfo_cannot_override_signed_subject(monkeypatch):
+    monkeypatch.setattr(oauth, "provider_json", lambda *a, **kw: {"sub": "unexpected-account"})
+    with pytest.raises(oauth.ProviderError) as failure:
+        oauth.linkedin_profile({"access_token": "test-access"}, {"sub": "verified-account"})
+    assert failure.value.category == "userinfo_subject"
